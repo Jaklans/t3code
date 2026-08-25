@@ -819,7 +819,10 @@ export const WINDOWS_SERVER_ASAR_IGNORE_GLOBS = [
   "**/node_modules/.bin",
   "**/node_modules/.bin/**",
 ] as const;
-export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 80;
+// Fork: raised from 80 — the arm64 payload carries a few extra native files
+// (win32-arm64 node-pty ships conpty variants; msgpackr-extract has no
+// win32-arm64 prebuild upstream and compiles locally).
+export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 96;
 export const WINDOWS_SERVER_RESOURCE_SOURCE_DIR = "apps/desktop/prod-resources/windows-server";
 export const WINDOWS_SERVER_EXTRA_RESOURCES = [
   {
@@ -2382,6 +2385,7 @@ const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(functio
   const path = yield* Path.Path;
   const pendingDirectories = [root];
   let count = 0;
+  const files: string[] = [];
 
   while (pendingDirectories.length > 0) {
     const directory = pendingDirectories.pop();
@@ -2394,11 +2398,12 @@ const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(functio
         pendingDirectories.push(entryPath);
       } else if (stat.type === "File") {
         count += 1;
+        files.push(path.relative(root, entryPath));
       }
     }
   }
 
-  return count;
+  return { count, files };
 });
 
 export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
@@ -2590,7 +2595,11 @@ export const validateWindowsPackagedPayload = Effect.fn(
     });
   }
 
-  const fileCount = yield* countPayloadFiles(packagedAppDir);
+  const payload = yield* countPayloadFiles(packagedAppDir);
+  const fileCount = payload.count;
+  yield* Effect.log(
+    `Windows packaged payload files (${String(fileCount)}):\n${payload.files.sort().join("\n")}`,
+  );
   if (fileCount > fileLimit) {
     return yield* new WindowsPackagedPayloadValidationError({
       reason: "file-limit-exceeded",
