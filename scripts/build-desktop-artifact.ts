@@ -3021,6 +3021,7 @@ const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(functio
   const path = yield* Path.Path;
   const pendingDirectories = [root];
   let count = 0;
+  const files: string[] = [];
 
   while (pendingDirectories.length > 0) {
     const directory = pendingDirectories.pop();
@@ -3033,11 +3034,12 @@ const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(functio
         pendingDirectories.push(entryPath);
       } else if (stat.type === "File") {
         count += 1;
+        files.push(path.relative(root, entryPath));
       }
     }
   }
 
-  return count;
+  return { count, files };
 });
 
 export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
@@ -3323,7 +3325,11 @@ export const validateWindowsPackagedPayload = Effect.fn(
     }
   }
 
-  const fileCount = yield* countPayloadFiles(packagedAppDir);
+  const payload = yield* countPayloadFiles(packagedAppDir);
+  const fileCount = payload.count;
+  yield* Effect.log(
+    `Windows packaged payload files (${String(fileCount)}):\n${payload.files.sort().join("\n")}`,
+  );
   if (fileCount > fileLimit) {
     return yield* new WindowsPackagedPayloadValidationError({
       reason: "file-limit-exceeded",
