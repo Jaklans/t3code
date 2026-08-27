@@ -591,6 +591,24 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   const nodeBinDir = lastSlash > 0 ? preflight.nodePath.slice(0, lastSlash) : "/usr/bin";
   const launchPath = `${nodeBinDir}:${WSL_SERVER_SYSTEM_PATH}:${preflight.resolvedPath}`;
 
+  // Executing the server tree from the Windows install pays a 9P round trip
+  // per module read, which dominates WSL backend boot time (and is worst on
+  // the first launch after an update, when nothing is cached). Materialize a
+  // distro-native copy of the tree (version-keyed, reused across launches)
+  // and launch from ext4; any failure falls back to the /mnt/c path the
+  // preflight already validated. Dev checkouts keep running in place.
+  const nativeTreeRoot = environment.isPackaged
+    ? yield* wslEnvironment.materializeServerTree(
+        preflight.runningDistro,
+        wslAppRoot,
+        environment.appVersion,
+      )
+    : Option.none<string>();
+  const launchEntryPath = Option.match(nativeTreeRoot, {
+    onNone: () => preflight.linuxEntryPath,
+    onSome: (root) => `${root}/apps/server/dist/bin.mjs`,
+  });
+
   return {
     ...baseConfig,
     args: [
@@ -599,7 +617,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       "env",
       `PATH=${launchPath}`,
       preflight.nodePath,
-      preflight.linuxEntryPath,
+      launchEntryPath,
       "--bootstrap-fd",
       "0",
       ...devUrlArgs,

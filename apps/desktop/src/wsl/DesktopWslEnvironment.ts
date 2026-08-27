@@ -23,6 +23,8 @@ const PROBE_TIMEOUT = Duration.seconds(10);
 const TOOLCHAIN_TIMEOUT = Duration.seconds(10);
 const BUILD_TIMEOUT = Duration.minutes(5);
 const USER_HOME_TIMEOUT = Duration.seconds(5);
+const TREE_EXEC_TIMEOUT = Duration.seconds(20);
+const MATERIALIZE_TIMEOUT = Duration.minutes(3);
 const TOOLCHAIN_TRANSPORT_RETRY_LIMIT = 12;
 const BUILD_TRANSPORT_RETRY_LIMIT = 2;
 
@@ -84,6 +86,16 @@ export class DesktopWslEnvironment extends Context.Service<
       windowsRepoRoot: string,
       options?: EnsureWslNodePtyOptions,
     ) => Effect.Effect<EnsureWslNodePtyResult>;
+    // Copies the extracted server tree into the distro (version-keyed under
+    // ~/.t3/desktop-wsl-server-tree) and resolves the Linux-native root, so
+    // the WSL backend can execute from ext4 instead of paying a 9P round
+    // trip per module read. None on any failure — callers fall back to the
+    // /mnt/c path.
+    readonly materializeServerTree: (
+      distro: string | null,
+      windowsTreeRoot: string,
+      version: string,
+    ) => Effect.Effect<Option.Option<string>>;
   }
 >()("@t3tools/desktop/wsl/DesktopWslEnvironment") {}
 
@@ -759,6 +771,156 @@ const getUserHomeImpl = (
     Effect.orElseSucceed(() => Option.none<string>()),
   );
 
+// Runs a single program inside the distro via `wsl.exe --exec` (no shell, so
+// argv reaches the Linux side verbatim) and resolves its exit code. Transport
+// failures and timeouts surface as non-zero codes; callers treat any non-zero
+// as "not done / not possible" and fall back.
+const runWslExecImpl = (
+  distro: string | null,
+  execArgs: ReadonlyArray<string>,
+): Effect.Effect<number, never, ChildProcessSpawner.ChildProcessSpawner> =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const command = ChildProcess.make(
+        "wsl.exe",
+        [...buildDistroArgs(distro), "--exec", ...execArgs],
+        {
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+          killSignal: "SIGTERM",
+          forceKillAfter: PROCESS_TERMINATE_GRACE,
+        },
+      );
+      const handle = yield* spawner.spawn(command);
+      return (yield* handle.exitCode) as unknown as number;
+    }),
+  ).pipe(
+    Effect.timeoutOption(TREE_EXEC_TIMEOUT),
+    Effect.map(Option.getOrElse(() => 124)),
+    Effect.orElseSucceed(() => 127),
+  );
+
+// The WSL backend executes the server tree across the 9P boundary when it
+// runs from the Windows install: every module read is a cross-VM round trip,
+// which dominates backend boot time and gets dramatically worse right after
+// an app update when nothing is cached. Copy the already-extracted tree into
+// the distro once per app version and launch from native disk instead.
+//
+// Transfer runs Windows tar.exe (reads NTFS locally) streamed into a single
+// `tar -x` inside the distro — one sequential pipe crosses the boundary, so
+// the copy takes seconds where a per-file copy over /mnt/c takes minutes.
+// The staged directory is only promoted (mv) after the entry file is
+// verified and a completion marker is written, so a torn copy can never be
+// mistaken for a usable tree.
+const materializeServerTreeImpl = (
+  distro: string | null,
+  windowsTreeRoot: string,
+  version: string,
+  tarExePath: string,
+): Effect.Effect<Option.Option<string>, never, ChildProcessSpawner.ChildProcessSpawner> =>
+  Effect.gen(function* () {
+    const home = yield* getUserHomeImpl(distro);
+    if (Option.isNone(home)) return Option.none<string>();
+    const treeRoot = `${home.value}/.t3/desktop-wsl-server-tree`;
+    const versionDir = `${treeRoot}/${version}`;
+    const markerPath = `${versionDir}/.t3code-complete`;
+    const stagingDir = `${versionDir}.staging`;
+
+    if ((yield* runWslExecImpl(distro, ["test", "-f", markerPath])) === 0) {
+      return Option.some(versionDir);
+    }
+
+    yield* runWslExecImpl(distro, ["rm", "-rf", stagingDir]);
+    if ((yield* runWslExecImpl(distro, ["mkdir", "-p", stagingDir])) !== 0) {
+      return Option.none<string>();
+    }
+
+    const cleanupStaging = runWslExecImpl(distro, ["rm", "-rf", stagingDir]).pipe(Effect.asVoid);
+
+    const streamed = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const tarHandle = yield* spawner.spawn(
+          ChildProcess.make(tarExePath, ["-cf", "-", "-C", windowsTreeRoot, "."], {
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "ignore",
+            killSignal: "SIGTERM",
+            forceKillAfter: PROCESS_TERMINATE_GRACE,
+          }),
+        );
+        const extractHandle = yield* spawner.spawn(
+          ChildProcess.make(
+            "wsl.exe",
+            [...buildDistroArgs(distro), "--exec", "tar", "-xf", "-", "-C", stagingDir],
+            {
+              stdin: tarHandle.stdout,
+              stdout: "ignore",
+              stderr: "ignore",
+              killSignal: "SIGTERM",
+              forceKillAfter: PROCESS_TERMINATE_GRACE,
+            },
+          ),
+        );
+        const [tarExit, extractExit] = yield* Effect.all(
+          [tarHandle.exitCode, extractHandle.exitCode],
+          { concurrency: "unbounded" },
+        );
+        return (tarExit as unknown as number) === 0 && (extractExit as unknown as number) === 0;
+      }),
+    ).pipe(
+      Effect.timeoutOption(MATERIALIZE_TIMEOUT),
+      Effect.map(Option.getOrElse(() => false)),
+      Effect.orElseSucceed(() => false),
+    );
+
+    if (!streamed) {
+      yield* cleanupStaging;
+      return Option.none<string>();
+    }
+
+    const entryOk =
+      (yield* runWslExecImpl(distro, ["test", "-f", `${stagingDir}/apps/server/dist/bin.mjs`])) ===
+      0;
+    if (!entryOk) {
+      yield* cleanupStaging;
+      return Option.none<string>();
+    }
+
+    if ((yield* runWslExecImpl(distro, ["touch", `${stagingDir}/.t3code-complete`])) !== 0) {
+      yield* cleanupStaging;
+      return Option.none<string>();
+    }
+    yield* runWslExecImpl(distro, ["rm", "-rf", versionDir]);
+    if ((yield* runWslExecImpl(distro, ["mv", stagingDir, versionDir])) !== 0) {
+      yield* cleanupStaging;
+      return Option.none<string>();
+    }
+
+    // Sweep trees left behind by previous app versions. Best-effort: a stale
+    // sibling must not block the backend from launching.
+    yield* runWslExecImpl(distro, [
+      "find",
+      treeRoot,
+      "-maxdepth",
+      "1",
+      "-mindepth",
+      "1",
+      "!",
+      "-name",
+      version,
+      "-exec",
+      "rm",
+      "-rf",
+      "{}",
+      "+",
+    ]);
+
+    return Option.some(versionDir);
+  });
+
 const makeIsAvailable = (
   platform: NodeJS.Platform,
   windir: string,
@@ -783,6 +945,11 @@ export interface DesktopWslEnvironmentTestStub {
     windowsRepoRoot: string,
     options?: EnsureWslNodePtyOptions,
   ) => EnsureWslNodePtyResult;
+  readonly materializeServerTree?: (
+    distro: string | null,
+    windowsTreeRoot: string,
+    version: string,
+  ) => Option.Option<string>;
 }
 
 export const layerTest = (stub: DesktopWslEnvironmentTestStub = {}) => {
@@ -807,6 +974,10 @@ export const layerTest = (stub: DesktopWslEnvironmentTestStub = {}) => {
             reason: "ensureNodePty stub not configured",
             fatal: true,
           },
+        ),
+      materializeServerTree: (distro, windowsTreeRoot, version) =>
+        Effect.succeed(
+          stub.materializeServerTree?.(distro, windowsTreeRoot, version) ?? Option.none<string>(),
         ),
     }),
   );
@@ -866,6 +1037,15 @@ export const layer = Layer.effect(
     const getDistroIp = (distro: string | null) =>
       provideSpawner(getDistroIpImpl(distro)).pipe(Effect.withSpan("desktop.wsl.getDistroIp"));
 
+    const materializeServerTree = (
+      distro: string | null,
+      windowsTreeRoot: string,
+      version: string,
+    ) =>
+      provideSpawner(
+        materializeServerTreeImpl(distro, windowsTreeRoot, version, `${windir}\\System32\\tar.exe`),
+      ).pipe(Effect.withSpan("desktop.wsl.materializeServerTree"));
+
     const probeDistros = provideSpawner(probeWslDistros).pipe(
       Effect.withSpan("desktop.wsl.probeDistros"),
     );
@@ -886,6 +1066,7 @@ export const layer = Layer.effect(
         provideSpawner(ensureNodePtyImpl(distro, windowsRepoRoot, windowsToWslPath, options)).pipe(
           Effect.withSpan("desktop.wsl.ensureNodePty"),
         ),
+      materializeServerTree,
     });
   }),
 );
