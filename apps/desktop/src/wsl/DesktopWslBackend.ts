@@ -197,7 +197,11 @@ export const layer = Layer.effect(
       // orchestrator skips registering a parallel "wsl:<distro>"
       // secondary. Without this skip we'd spin up two WSL processes
       // on the same distro for users who explicitly asked for one.
-      const shouldRun = settings.wslBackendEnabled && available && !settings.wslOnly;
+      // Attach mode likewise makes the primary the WSL service itself; a
+      // desktop-spawned secondary would be exactly the process the user
+      // opted out of.
+      const shouldRun =
+        settings.wslBackendEnabled && available && !settings.wslOnly && !settings.wslAttach;
       const targetId = shouldRun
         ? Option.some(resolveTargetInstanceId(settings.wslDistro))
         : Option.none<DesktopBackendPool.BackendInstanceId>();

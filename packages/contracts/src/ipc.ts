@@ -491,6 +491,8 @@ export interface DesktopWslState {
   // started. Toggling this requires an app restart because the
   // primary backend's spec is captured once at layer init.
   wslOnly: boolean;
+  /** Attach-mode primary (standing WSL background service). Optional for older shells. */
+  wslAttach?: boolean;
   distros: readonly DesktopWslDistro[];
   // Reason the dual-mode WSL backend last failed preflight (no node, wrong
   // version, missing build tools), or null. Surfaced inline in Connections
@@ -504,6 +506,9 @@ export const DesktopWslStateSchema = Schema.Struct({
   distro: Schema.NullOr(Schema.String),
   available: Schema.Boolean,
   wslOnly: Schema.Boolean,
+  // Attach-mode: the desktop is a pure client of the standing WSL background
+  // service (`t3 service`). Optional so older web clients decode fine.
+  wslAttach: Schema.optionalKey(Schema.Boolean),
   distros: Schema.Array(DesktopWslDistroSchema),
   preflightError: Schema.NullOr(Schema.String),
 });
@@ -1111,6 +1116,8 @@ export interface DesktopBridge {
   setWslBackendEnabled: (enabled: boolean) => Promise<DesktopWslState>;
   setWslDistro: (distro: string | null) => Promise<DesktopWslState>;
   setWslOnly: (enabled: boolean) => Promise<DesktopWslState>;
+  /** Optional while older desktop shells can host a newer web client. */
+  setWslAttach?: (enabled: boolean) => Promise<DesktopWslState>;
   pickFolder: (options?: PickFolderOptions) => Promise<string | null>;
   /** Optional while older desktop shells can host a newer web client. */
   pickProjectFavicon?: (initialPath?: string) => Promise<string | null>;

@@ -1872,7 +1872,10 @@ export function ConnectionsSettings() {
     // wsl-only switch separately. Resolved through enable-mode action
     // buttons on the dialog rather than a single Confirm.
     | { readonly kind: "enable"; readonly nextDistro: string | null }
-    | { readonly kind: "wsl-only"; readonly nextValue: boolean };
+    | { readonly kind: "wsl-only"; readonly nextValue: boolean }
+    // Attach to the standing WSL background service (`t3 service`) instead
+    // of launching any backend. Relaunches like wsl-only.
+    | { readonly kind: "wsl-attach"; readonly nextValue: boolean };
   const [pendingWslChange, setPendingWslChange] = useState<PendingWslChange | null>(null);
   const isWslConfirmDialogOpen = pendingWslChange !== null;
   const [pendingTailscaleServeEndpoint, setPendingTailscaleServeEndpoint] =
@@ -2843,6 +2846,15 @@ export function ConnectionsSettings() {
     [desktopBridge, desktopWslState],
   );
 
+  const handleToggleWslAttach = useCallback(
+    (enabled: boolean) => {
+      if (!desktopBridge?.setWslAttach || !desktopWslState) return;
+      if ((desktopWslState.wslAttach ?? false) === enabled) return;
+      setPendingWslChange({ kind: "wsl-attach", nextValue: enabled });
+    },
+    [desktopBridge, desktopWslState],
+  );
+
   const handleConfirmWslChange = useCallback(() => {
     if (!desktopBridge || !pendingWslChange) return;
     const change = pendingWslChange;
@@ -2863,6 +2875,12 @@ export function ConnectionsSettings() {
     }
     if (change.kind === "distro") {
       void applyWslSettingChange(() => desktopBridge.setWslDistro(change.nextDistro));
+      return;
+    }
+    if (change.kind === "wsl-attach") {
+      const setWslAttach = desktopBridge.setWslAttach;
+      if (!setWslAttach) return;
+      void applyWslSettingChange(() => setWslAttach(change.nextValue));
       return;
     }
     void applyWslSettingChange(() => desktopBridge.setWslOnly(change.nextValue));
@@ -3008,6 +3026,21 @@ export function ConnectionsSettings() {
                 disabled={isUpdatingWslBackend}
                 onCheckedChange={(checked) => handleToggleWslOnly(checked)}
                 aria-label="Run WSL only"
+              />
+            }
+          />
+        ) : null}
+        {desktopWslState.enabled && desktopBridge?.setWslAttach ? (
+          <SettingsRow
+            title="Attach to WSL service"
+            description="Don't launch a backend at all. T3 Code connects to the background service installed in the distro (t3 service install) and installs or starts it if needed, but never stops it — closing the app leaves your sessions running. T3 Code restarts when you change this."
+            className="bg-muted/20 pl-7 sm:pl-8"
+            control={
+              <Switch
+                checked={desktopWslState.wslAttach ?? false}
+                disabled={isUpdatingWslBackend}
+                onCheckedChange={(checked) => handleToggleWslAttach(checked)}
+                aria-label="Attach to WSL service"
               />
             }
           />
@@ -3305,9 +3338,13 @@ export function ConnectionsSettings() {
                       ? "Switch WSL distro?"
                       : pendingWslChange?.kind === "enable"
                         ? "Start the WSL backend"
-                        : pendingWslChange?.nextValue
-                          ? "Run only the WSL backend?"
-                          : "Re-enable the Windows backend?"}
+                        : pendingWslChange?.kind === "wsl-attach"
+                          ? pendingWslChange.nextValue
+                            ? "Attach to the WSL background service?"
+                            : "Stop attaching to the WSL background service?"
+                          : pendingWslChange?.nextValue
+                            ? "Run only the WSL backend?"
+                            : "Re-enable the Windows backend?"}
                 </AlertDialogTitle>
                 <AlertDialogDescription>
                   {pendingWslChange?.kind === "disable"
@@ -3318,9 +3355,13 @@ export function ConnectionsSettings() {
                       ? "T3 Code will restart the WSL backend on the new distro. Sessions still running on the current distro will be interrupted."
                       : pendingWslChange?.kind === "enable"
                         ? "Run the WSL backend alongside the Windows one, or stop the Windows backend and use only WSL? You can change this later from Settings."
-                        : pendingWslChange?.nextValue
-                          ? "T3 Code will restart and start only the WSL backend. Your Windows-side projects won't be accessible until you turn this off again."
-                          : "T3 Code will restart and bring the Windows backend back up alongside WSL."}
+                        : pendingWslChange?.kind === "wsl-attach"
+                          ? pendingWslChange.nextValue
+                            ? "T3 Code will restart as a client of the background service in your distro. The service keeps running after you close T3 Code. If it isn't installed yet, T3 Code installs it (npx t3@latest service install), which can take a few minutes."
+                            : "T3 Code will restart and launch its own WSL backend again. The background service is left running in the distro."
+                          : pendingWslChange?.nextValue
+                            ? "T3 Code will restart and start only the WSL backend. Your Windows-side projects won't be accessible until you turn this off again."
+                            : "T3 Code will restart and bring the Windows backend back up alongside WSL."}
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>

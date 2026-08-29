@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { ChildProcessSpawner } from "effect/unstable/process";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -32,6 +33,13 @@ const encodePersistedServerObservabilitySettingsDocument = Schema.encodeEffect(
 
 const isDesktopBackendObservabilitySettingsReadError = Schema.is(
   DesktopBackendConfiguration.DesktopBackendObservabilitySettingsReadError,
+);
+
+// Attach-mode probing is the only HTTP use in this module; no test here
+// enables attach mode, so any request is a bug.
+const httpClientStubLayer = Layer.succeed(
+  HttpClient.HttpClient,
+  HttpClient.make(() => Effect.die("unexpected HTTP request")),
 );
 
 const serverExposureLayer = Layer.succeed(DesktopServerExposure.DesktopServerExposure, {
@@ -115,6 +123,7 @@ const withHarness = <A, E, R>(
     return yield* effect.pipe(
       Effect.provide(
         DesktopBackendConfiguration.layer.pipe(
+          Layer.provideMerge(httpClientStubLayer),
           Layer.provideMerge(serverExposureLayer),
           Layer.provideMerge(DesktopAppSettings.layerTest()),
           Layer.provideMerge(DesktopWslEnvironment.layerTest()),
@@ -194,6 +203,7 @@ const withPackagedWslHarness = <A, E, R>(
       Effect.provide(
         DesktopBackendConfiguration.layer.pipe(
           Layer.provideMerge(serverExposureLayer),
+          Layer.provideMerge(httpClientStubLayer),
           Layer.provideMerge(DesktopAppSettings.layerTest()),
           Layer.provideMerge(serverTreeLayer),
           Layer.provideMerge(
@@ -264,6 +274,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(DesktopAppSettings.layerTest()),
             Layer.provideMerge(DesktopWslEnvironment.layerTest()),
@@ -326,6 +337,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(DesktopAppSettings.layerTest()),
             Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -661,6 +673,7 @@ describe("DesktopBackendConfiguration", () => {
         }).pipe(
           Effect.provide(
             DesktopBackendConfiguration.layer.pipe(
+              Layer.provideMerge(httpClientStubLayer),
               Layer.provideMerge(serverExposureLayer),
               Layer.provideMerge(DesktopAppSettings.layerTest()),
               Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -798,6 +811,7 @@ describe("DesktopBackendConfiguration", () => {
         Effect.provide(
           Layer.mergeAll(
             DesktopBackendConfiguration.layer.pipe(
+              Layer.provideMerge(httpClientStubLayer),
               Layer.provideMerge(serverExposureLayer),
               Layer.provideMerge(DesktopAppSettings.layerTest()),
               Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -840,6 +854,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(DesktopAppSettings.layerTest()),
             Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -900,6 +915,7 @@ describe("DesktopBackendConfiguration", () => {
         }).pipe(
           Effect.provide(
             DesktopBackendConfiguration.layer.pipe(
+              Layer.provideMerge(httpClientStubLayer),
               Layer.provideMerge(serverExposureLayer),
               Layer.provideMerge(DesktopAppSettings.layerTest()),
               Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -945,6 +961,7 @@ describe("DesktopBackendConfiguration", () => {
         }).pipe(
           Effect.provide(
             DesktopBackendConfiguration.layer.pipe(
+              Layer.provideMerge(httpClientStubLayer),
               Layer.provideMerge(serverExposureLayer),
               Layer.provideMerge(
                 DesktopAppSettings.layerTest({
@@ -982,6 +999,7 @@ describe("DesktopBackendConfiguration", () => {
         }).pipe(
           Effect.provide(
             DesktopBackendConfiguration.layer.pipe(
+              Layer.provideMerge(httpClientStubLayer),
               Layer.provideMerge(serverExposureLayer),
               Layer.provideMerge(
                 DesktopAppSettings.layerTest({
@@ -1023,6 +1041,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(DesktopAppSettings.layerTest()),
             Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -1058,6 +1077,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(DesktopAppSettings.layerTest()),
             Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -1092,6 +1112,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(DesktopAppSettings.layerTest()),
             Layer.provideMerge(
@@ -1133,6 +1154,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(DesktopAppSettings.layerTest()),
             Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -1163,6 +1185,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(
               DesktopAppSettings.layerTest({
@@ -1212,6 +1235,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(DesktopAppSettings.layerTest()),
             Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -1258,6 +1282,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(DesktopAppSettings.layerTest()),
             Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -1302,6 +1327,7 @@ describe("DesktopBackendConfiguration", () => {
       }).pipe(
         Effect.provide(
           DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(httpClientStubLayer),
             Layer.provideMerge(serverExposureLayer),
             Layer.provideMerge(
               DesktopAppSettings.layerTest({
@@ -1331,6 +1357,7 @@ describe("DesktopBackendConfiguration", () => {
     // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- This test intentionally replicates the sync IPC handler's runSync path to catch a regression to async-only resolution; it.effect would mask it.
     const runtime = ManagedRuntime.make(
       DesktopBackendConfiguration.layer.pipe(
+        Layer.provideMerge(httpClientStubLayer),
         Layer.provideMerge(serverExposureLayer),
         Layer.provideMerge(DesktopAppSettings.layerTest()),
         Layer.provideMerge(DesktopWslServerTree.layerTest()),
@@ -1360,4 +1387,126 @@ describe("DesktopBackendConfiguration", () => {
       await runtime.dispose();
     }
   });
+
+  it.effect("resolvePrimary attaches to the running WSL service in attach mode", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-backend-config-test-",
+      });
+      const probedUrls: string[] = [];
+      const serviceHttpLayer = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => {
+          probedUrls.push(request.url);
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(request, new Response(null, { status: 200 })),
+          );
+        }),
+      );
+
+      yield* Effect.gen(function* () {
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        const config = yield* configuration.resolvePrimary;
+
+        assert.isTrue(config.attached);
+        assert.equal(config.httpBaseUrl.href, "http://127.0.0.1:3999/");
+        assert.equal(config.runningDistro, "Ubuntu");
+        assert.deepEqual(config.args, []);
+        assert.isTrue(Option.isNone(config.preflightFailure));
+        assert.deepEqual(probedUrls, ["http://127.0.0.1:3999/.well-known/t3/environment"]);
+        assert.equal(yield* configuration.resolvePrimaryLabel, "WSL service");
+        assert.deepEqual(
+          Option.map(yield* configuration.resolveAttachOrigin, (origin) => origin.href),
+          Option.some("http://127.0.0.1:3999/"),
+        );
+      }).pipe(
+        Effect.provide(
+          DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(serviceHttpLayer),
+            Layer.provideMerge(serverExposureLayer),
+            Layer.provideMerge(
+              DesktopAppSettings.layerTest({
+                ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+                wslBackendEnabled: true,
+                wslAttach: true,
+              }),
+            ),
+            Layer.provideMerge(DesktopWslServerTree.layerTest()),
+            Layer.provideMerge(
+              DesktopWslEnvironment.layerTest({
+                isAvailable: true,
+                distros: [{ name: "Ubuntu", isDefault: true, version: 2 }],
+                readServiceRuntime: () =>
+                  Option.some({
+                    pid: 4242,
+                    port: 3999,
+                    host: "0.0.0.0",
+                    origin: "http://127.0.0.1:3999",
+                  }),
+              }),
+            ),
+            Layer.provideMerge(makeEnvironmentLayer(baseDir, { platform: "win32" })),
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("resolvePrimary starts an installed but stopped WSL service and keeps retrying", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-backend-config-test-",
+      });
+      const startedDistros: Array<string | null> = [];
+      const unreachableHttpLayer = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 503 }))),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        const config = yield* configuration.resolvePrimary;
+        const failure = Option.getOrThrow(config.preflightFailure);
+
+        assert.isTrue(config.attached);
+        // No runtime state yet: discovery falls back to the CLI default port.
+        assert.equal(config.httpBaseUrl.href, "http://127.0.0.1:3773/");
+        assert.isFalse(failure.fatal);
+        assert.isUndefined(failure.retryLimit);
+        assert.include(failure.reason, "Starting the T3 Code background service");
+        assert.deepEqual(startedDistros, ["Ubuntu"]);
+      }).pipe(
+        Effect.provide(
+          DesktopBackendConfiguration.layer.pipe(
+            Layer.provideMerge(unreachableHttpLayer),
+            Layer.provideMerge(serverExposureLayer),
+            Layer.provideMerge(
+              DesktopAppSettings.layerTest({
+                ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+                wslBackendEnabled: true,
+                wslAttach: true,
+              }),
+            ),
+            Layer.provideMerge(DesktopWslServerTree.layerTest()),
+            Layer.provideMerge(
+              DesktopWslEnvironment.layerTest({
+                isAvailable: true,
+                distros: [{ name: "Ubuntu", isDefault: true, version: 2 }],
+                getServiceStatus: () => ({ installed: true, active: false }),
+                startService: (distro) => {
+                  startedDistros.push(distro);
+                  return true;
+                },
+              }),
+            ),
+            Layer.provideMerge(makeEnvironmentLayer(baseDir, { platform: "win32" })),
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });

@@ -31,6 +31,7 @@ const readWslState: Effect.Effect<
     distro: settings.wslDistro,
     available,
     wslOnly: settings.wslOnly,
+    wslAttach: settings.wslAttach,
     distros,
     // Only the dual-mode secondary records this; a wsl-only failure surfaces via
     // a dialog + Windows fallback, so it stays null there.
@@ -116,6 +117,26 @@ export const setWslOnly = makeIpcMethod({
     const state = yield* readWslState;
     if (state.enabled && change.changed) {
       yield* lifecycle.relaunch(`wslOnly=${enabled}`);
+    }
+    return state;
+  }),
+});
+
+export const setWslAttach = makeIpcMethod({
+  channel: IpcChannels.SET_WSL_ATTACH_CHANNEL,
+  payload: Schema.Boolean,
+  result: DesktopWslStateSchema,
+  handler: Effect.fn("desktop.ipc.wsl.setAttach")(function* (enabled) {
+    // Attach mode replaces the pool's primary with a client of the standing
+    // WSL service; like wsl-only, that choice is captured once at layer init,
+    // so flipping it while WSL is enabled relaunches. With WSL disabled it
+    // only stages the preference for the next enable.
+    const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
+    const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
+    const change = yield* appSettings.setWslAttach(enabled);
+    const state = yield* readWslState;
+    if (state.enabled && change.changed) {
+      yield* lifecycle.relaunch(`wslAttach=${enabled}`);
     }
     return state;
   }),

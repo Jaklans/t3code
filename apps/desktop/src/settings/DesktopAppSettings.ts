@@ -48,6 +48,14 @@ export interface DesktopSettings {
   // this requires a desktop restart because the pool's primary spec is
   // chosen once at layer init.
   readonly wslOnly: boolean;
+  // When true (and wslBackendEnabled is also true) the desktop does not
+  // launch any backend of its own. It attaches to the standing T3 Code
+  // background service inside the distro (`t3 service install`, systemd
+  // user unit) and only ever bootstraps that service — installing it when
+  // absent, starting it when stopped — never stopping it. Closing the app
+  // leaves the service and its sessions running. Changing this requires a
+  // desktop restart, like wslOnly.
+  readonly wslAttach: boolean;
 }
 
 export interface DesktopSettingsChange {
@@ -84,6 +92,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   wslBackendEnabled: false,
   wslDistro: null,
   wslOnly: false,
+  wslAttach: false,
 };
 
 const DesktopWindowBoundsDocument = Schema.Struct({
@@ -109,6 +118,7 @@ const DesktopSettingsDocument = Schema.Struct({
   wslMode: Schema.optionalKey(Schema.Literals(["local", "wsl"])),
   wslDistro: Schema.optionalKey(Schema.NullOr(Schema.String)),
   wslOnly: Schema.optionalKey(Schema.Boolean),
+  wslAttach: Schema.optionalKey(Schema.Boolean),
 });
 
 type DesktopSettingsDocument = typeof DesktopSettingsDocument.Type;
@@ -175,6 +185,9 @@ export class DesktopAppSettings extends Context.Service<
     readonly setWslOnly: (
       enabled: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setWslAttach: (
+      enabled: boolean,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly applyWslWindowsFallback: Effect.Effect<
       DesktopSettingsChange,
       DesktopSettingsWriteError
@@ -238,6 +251,7 @@ function normalizeDesktopSettingsDocument(
     wslBackendEnabled,
     wslDistro: normalizeWslDistro(parsed.wslDistro),
     wslOnly: parsed.wslOnly === true,
+    wslAttach: parsed.wslAttach === true,
   };
 }
 
@@ -279,6 +293,9 @@ function toDesktopSettingsDocument(
   }
   if (settings.wslOnly !== defaults.wslOnly) {
     document.wslOnly = settings.wslOnly;
+  }
+  if (settings.wslAttach !== defaults.wslAttach) {
+    document.wslAttach = settings.wslAttach;
   }
 
   return document;
@@ -370,8 +387,17 @@ function setWslOnly(settings: DesktopSettings, enabled: boolean): DesktopSetting
       };
 }
 
+function setWslAttach(settings: DesktopSettings, enabled: boolean): DesktopSettings {
+  return settings.wslAttach === enabled
+    ? settings
+    : {
+        ...settings,
+        wslAttach: enabled,
+      };
+}
+
 function applyWslWindowsFallback(settings: DesktopSettings): DesktopSettings {
-  return setWslOnly(setWslBackendEnabled(settings, false), false);
+  return setWslAttach(setWslOnly(setWslBackendEnabled(settings, false), false), false);
 }
 
 function readSettings(
@@ -545,6 +571,10 @@ export const make = Effect.gen(function* () {
       persist((settings) => setWslOnly(settings, enabled)).pipe(
         Effect.withSpan("desktop.settings.setWslOnly", { attributes: { enabled } }),
       ),
+    setWslAttach: (enabled) =>
+      persist((settings) => setWslAttach(settings, enabled)).pipe(
+        Effect.withSpan("desktop.settings.setWslAttach", { attributes: { enabled } }),
+      ),
     applyWslWindowsFallback: persist(applyWslWindowsFallback).pipe(
       Effect.withSpan("desktop.settings.applyWslWindowsFallback"),
     ),
@@ -586,6 +616,7 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
           update((settings) => setWslBackendEnabled(settings, enabled)),
         setWslDistro: (distro) => update((settings) => setWslDistro(settings, distro)),
         setWslOnly: (enabled) => update((settings) => setWslOnly(settings, enabled)),
+        setWslAttach: (enabled) => update((settings) => setWslAttach(settings, enabled)),
         applyWslWindowsFallback: update(applyWslWindowsFallback),
         applyWslWindowsFallbackInMemory: update(applyWslWindowsFallback),
       });
