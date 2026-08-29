@@ -10,6 +10,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 
 import * as DesktopBackendPool from "./DesktopBackendPool.ts";
+import * as DesktopWslAttachAuth from "../wsl/DesktopWslAttachAuth.ts";
 
 export class DesktopLocalEnvironmentAuthBackendNotConfiguredError extends Schema.TaggedErrorClass<DesktopLocalEnvironmentAuthBackendNotConfiguredError>()(
   "DesktopLocalEnvironmentAuthBackendNotConfiguredError",
@@ -32,6 +33,8 @@ export class DesktopLocalEnvironmentAuthSessionBootstrapError extends Schema.Tag
 export const DesktopLocalEnvironmentAuthError = Schema.Union([
   DesktopLocalEnvironmentAuthBackendNotConfiguredError,
   DesktopLocalEnvironmentAuthSessionBootstrapError,
+  DesktopWslAttachAuth.DesktopWslAttachAuthPairingError,
+  DesktopWslAttachAuth.DesktopWslAttachAuthExchangeError,
 ]);
 export type DesktopLocalEnvironmentAuthError = typeof DesktopLocalEnvironmentAuthError.Type;
 
@@ -45,6 +48,7 @@ export class DesktopLocalEnvironmentAuth extends Context.Service<
 export const make = Effect.gen(function* () {
   const pool = yield* DesktopBackendPool.DesktopBackendPool;
   const httpClient = yield* HttpClient.HttpClient;
+  const attachAuth = yield* DesktopWslAttachAuth.DesktopWslAttachAuth;
   const tokenRef = yield* Ref.make(Option.none<string>());
   const mutex = yield* Semaphore.make(1);
 
@@ -63,6 +67,16 @@ export const make = Effect.gen(function* () {
           return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
         }
         const config = configOption.value;
+        if (config.attached) {
+          // Attached primary (standing WSL service): no desktop-issued seed
+          // exists, so pair through the service instead.
+          const token = yield* attachAuth.getBearerToken({
+            httpBaseUrl: config.httpBaseUrl,
+            distro: config.runningDistro ?? null,
+          });
+          yield* Ref.set(tokenRef, Option.some(token));
+          return token;
+        }
         const credential = config.bootstrap.desktopBootstrapToken;
         if (!credential) {
           return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();

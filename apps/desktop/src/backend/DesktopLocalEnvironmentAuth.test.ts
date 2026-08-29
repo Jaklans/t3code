@@ -9,6 +9,11 @@ import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts";
 
 import * as DesktopBackendPool from "./DesktopBackendPool.ts";
 import * as DesktopLocalEnvironmentAuth from "./DesktopLocalEnvironmentAuth.ts";
+import * as DesktopWslAttachAuth from "../wsl/DesktopWslAttachAuth.ts";
+
+const attachAuthStubLayer = Layer.succeed(DesktopWslAttachAuth.DesktopWslAttachAuth, {
+  getBearerToken: () => Effect.die("unexpected WSL attach auth"),
+});
 
 const config = {
   executablePath: "/electron",
@@ -65,7 +70,7 @@ describe("DesktopLocalEnvironmentAuth", () => {
         ]),
       } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
       const testLayer = DesktopLocalEnvironmentAuth.layer.pipe(
-        Layer.provide(Layer.mergeAll(poolLayer, httpClientLayer)),
+        Layer.provide(Layer.mergeAll(poolLayer, httpClientLayer, attachAuthStubLayer)),
       );
 
       const [first, second] = yield* Effect.gen(function* () {

@@ -109,6 +109,7 @@ describe("WSL IPC", () => {
         distro: "Debian",
         available: true,
         wslOnly: false,
+        wslAttach: false,
         distros: [],
         preflightError: null,
       });
@@ -145,6 +146,7 @@ describe("WSL IPC", () => {
         distro: "Debian",
         available: true,
         wslOnly: true,
+        wslAttach: false,
         distros: [],
         preflightError: null,
       });
@@ -179,6 +181,7 @@ describe("WSL IPC", () => {
         distro: null,
         available: true,
         wslOnly: true,
+        wslAttach: false,
         distros: [],
         preflightError: null,
       });
@@ -245,6 +248,7 @@ describe("WSL IPC", () => {
         distro: null,
         available: true,
         wslOnly: false,
+        wslAttach: false,
         distros: [],
         preflightError: null,
       });

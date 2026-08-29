@@ -25,6 +25,7 @@
 
 import * as Brand from "effect/Brand";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -66,6 +67,14 @@ const DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT = Duration.seconds(1);
 const DEFAULT_BACKEND_TERMINATE_GRACE = Duration.seconds(2);
 const DEFAULT_BACKEND_OUTPUT_DRAIN_TIMEOUT = Duration.seconds(5);
 const BACKEND_READINESS_PATH = "/.well-known/t3/environment";
+// Attached (not spawned) backends have no child process to observe, so the
+// instance watches liveness over HTTP instead. Several consecutive misses
+// before declaring the backend gone keeps a slow mirrored-network hiccup
+// from bouncing the window; the restart loop then re-resolves (rediscovers
+// the service, restarts it if needed) with the usual backoff.
+const ATTACHED_LIVENESS_INTERVAL = Duration.seconds(3);
+const ATTACHED_LIVENESS_PROBE_TIMEOUT = Duration.seconds(2);
+const ATTACHED_LIVENESS_FAILURE_THRESHOLD = 5;
 const { logWarning: logBackendProcessWarning } =
   DesktopObservability.makeComponentLogger("desktop-backend-process");
 
@@ -99,6 +108,11 @@ export interface DesktopBackendStartConfig extends BackendProcessContext {
   // Present for a WSL run after the configured/default distro has been
   // resolved to the concrete distro passed to wsl.exe.
   readonly runningDistro?: string;
+  // True when the backend at httpBaseUrl is owned by something else (the
+  // standing WSL background service). The instance then spawns nothing,
+  // signals nothing on stop, and only tracks readiness/liveness over HTTP.
+  // executablePath/entryPath/args/env are inert for attached configs.
+  readonly attached?: boolean;
 }
 
 // A preflight failure records whether it is fatal. Transient failures (WSL
@@ -622,6 +636,69 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
   } satisfies BackendProcessExit;
 });
 
+interface RunAttachedBackendOptions extends BackendProcessContext {
+  readonly readinessTimeout?: Duration.Duration;
+  readonly onReady?: () => Effect.Effect<void>;
+  readonly onReadinessFailure?: (error: BackendReadinessTimeoutError) => Effect.Effect<void>;
+}
+
+// Attach-mode counterpart of runBackendProcess: wait for the externally
+// owned backend to answer, report ready, then watch it until it stops
+// answering. Returns (like a process exit) when the backend is gone so the
+// instance's restart loop re-resolves configuration; interruption (stop)
+// simply abandons the watch — the backend itself is never touched.
+export const runAttachedBackend = Effect.fn("runAttachedBackend")(function* (
+  options: RunAttachedBackendOptions,
+): Effect.fn.Return<
+  BackendProcessExit,
+  BackendReadinessTimeoutError,
+  HttpClient.HttpClient | Scope.Scope
+> {
+  yield* waitForHttpReady({
+    executablePath: options.executablePath,
+    entryPath: options.entryPath,
+    cwd: options.cwd,
+    httpBaseUrl: options.httpBaseUrl,
+    timeout: options.readinessTimeout ?? DEFAULT_BACKEND_READINESS_TIMEOUT,
+  }).pipe(Effect.tapError((error) => options.onReadinessFailure?.(error) ?? Effect.void));
+  yield* options.onReady?.() ?? Effect.void;
+
+  const client = yield* HttpClient.HttpClient;
+  const readinessUrl = new URL(BACKEND_READINESS_PATH, options.httpBaseUrl).toString();
+  const probe = client.get(readinessUrl).pipe(
+    Effect.map((response) => response.status >= 200 && response.status < 300),
+    Effect.scoped,
+    Effect.timeout(ATTACHED_LIVENESS_PROBE_TIMEOUT),
+    Effect.orElseSucceed(() => false),
+  );
+  const watch = Effect.gen(function* () {
+    let consecutiveFailures = 0;
+    while (consecutiveFailures < ATTACHED_LIVENESS_FAILURE_THRESHOLD) {
+      yield* Effect.sleep(ATTACHED_LIVENESS_INTERVAL);
+      const alive = yield* probe;
+      consecutiveFailures = alive ? 0 : consecutiveFailures + 1;
+    }
+    return {
+      code: Option.none(),
+      reason: `attached backend at ${options.httpBaseUrl.href} stopped answering`,
+    } satisfies BackendProcessExit;
+  });
+  // A spawned run ends when its scoped child process is killed on scope
+  // close. Nothing here is scoped, so end the watch explicitly when the run
+  // scope closes (stop/quit) — the backend itself is left alone.
+  const closed = yield* Deferred.make<void>();
+  yield* Effect.addFinalizer(() => Deferred.succeed(closed, void 0).pipe(Effect.asVoid));
+  return yield* Effect.race(
+    watch,
+    Deferred.await(closed).pipe(
+      Effect.as({
+        code: Option.none(),
+        reason: "attached backend watch stopped",
+      } satisfies BackendProcessExit),
+    ),
+  );
+});
+
 // Factory for one pooled backend instance. The returned instance owns
 // its own state Ref, mutex, restart loop, and active child process;
 // nothing is shared between instances created from separate
@@ -717,9 +794,11 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           }
           return;
         }
-        const entryExists = yield* fileSystem
-          .exists(config.value.entryPath)
-          .pipe(Effect.orElseSucceed(() => false));
+        const entryExists = config.value.attached
+          ? true
+          : yield* fileSystem
+              .exists(config.value.entryPath)
+              .pipe(Effect.orElseSucceed(() => false));
 
         const resetFatalPreflightCounter =
           !current.desiredRunning && current.preflightFailureAttempt > 0;
@@ -899,59 +978,76 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           );
         });
 
-        const program = runBackendProcess({
-          ...config.value,
-          desktopTelemetryStream: desktopTelemetryPublisher.encoded,
-          onDesktopTelemetryControl: (message) =>
-            desktopTelemetryPublisher.handleControlForSource(spec.id, message),
-          onStarted: Effect.fn("desktop.backendInstance.onStarted")(function* (pid) {
-            yield* updateActiveRun(runId, (run) => ({
-              ...run,
-              pid: Option.some(pid),
-            }));
-            yield* backendOutputLog.beginSession({
-              details: `pid=${pid} port=${config.value.bootstrap.port} cwd=${config.value.cwd}`,
-            });
-          }),
-          onExitObserved: () =>
-            updateActiveRun(runId, (run) => ({
-              ...run,
-              exitObserved: true,
-            })),
-          onReady: Effect.fn("desktop.backendInstance.onReady")(function* () {
-            const isCurrentRun = yield* Ref.modify(state, (latest) => {
-              const activeRun = Option.getOrUndefined(latest.active);
-              if (activeRun?.id !== runId) {
-                return [false, latest] as const;
-              }
-
-              return [
-                true,
-                {
-                  ...latest,
-                  restartAttempt: 0,
-                  ready: true,
-                },
-              ] as const;
-            });
-            if (!isCurrentRun) {
-              return;
+        const onReady = Effect.fn("desktop.backendInstance.onReady")(function* () {
+          const isCurrentRun = yield* Ref.modify(state, (latest) => {
+            const activeRun = Option.getOrUndefined(latest.active);
+            if (activeRun?.id !== runId) {
+              return [false, latest] as const;
             }
 
-            yield* spec.onReady?.(config.value.httpBaseUrl) ?? Effect.void;
-          }),
-          onReadinessFailure: Effect.fn("desktop.backendInstance.onReadinessFailure")(
-            function* (error) {
-              yield* logInstanceWarning("backend readiness check failed during bootstrap", {
-                error: error.message,
-              });
-              yield* backendOutputLog.persistFailureSnapshot({
-                details: error.message,
-              });
-            },
-          ),
-          onOutput: (streamName, chunk) => backendOutputLog.writeOutputChunk(streamName, chunk),
-        }).pipe(
+            return [
+              true,
+              {
+                ...latest,
+                restartAttempt: 0,
+                ready: true,
+              },
+            ] as const;
+          });
+          if (!isCurrentRun) {
+            return;
+          }
+
+          yield* spec.onReady?.(config.value.httpBaseUrl) ?? Effect.void;
+        });
+        const onReadinessFailure = Effect.fn("desktop.backendInstance.onReadinessFailure")(
+          function* (error: BackendReadinessTimeoutError) {
+            yield* logInstanceWarning("backend readiness check failed during bootstrap", {
+              error: error.message,
+            });
+            yield* backendOutputLog.persistFailureSnapshot({
+              details: error.message,
+            });
+          },
+        );
+
+        const run: Effect.Effect<
+          BackendProcessExit,
+          BackendProcessError | BackendReadinessTimeoutError,
+          BackendProcessRunRequirements
+        > = config.value.attached
+          ? runAttachedBackend({
+              executablePath: config.value.executablePath,
+              entryPath: config.value.entryPath,
+              cwd: config.value.cwd,
+              httpBaseUrl: config.value.httpBaseUrl,
+              onReady,
+              onReadinessFailure,
+            })
+          : runBackendProcess({
+              ...config.value,
+              desktopTelemetryStream: desktopTelemetryPublisher.encoded,
+              onDesktopTelemetryControl: (message) =>
+                desktopTelemetryPublisher.handleControlForSource(spec.id, message),
+              onStarted: Effect.fn("desktop.backendInstance.onStarted")(function* (pid) {
+                yield* updateActiveRun(runId, (run) => ({
+                  ...run,
+                  pid: Option.some(pid),
+                }));
+                yield* backendOutputLog.beginSession({
+                  details: `pid=${pid} port=${config.value.bootstrap.port} cwd=${config.value.cwd}`,
+                });
+              }),
+              onExitObserved: () =>
+                updateActiveRun(runId, (run) => ({
+                  ...run,
+                  exitObserved: true,
+                })),
+              onReady,
+              onReadinessFailure,
+              onOutput: (streamName, chunk) => backendOutputLog.writeOutputChunk(streamName, chunk),
+            });
+        const program = run.pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Scope.provide(runScope),

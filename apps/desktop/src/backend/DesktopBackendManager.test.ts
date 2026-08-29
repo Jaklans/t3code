@@ -1475,4 +1475,87 @@ describe("DesktopBackendManager", () => {
       }).pipe(Effect.provide(TestClock.layer())),
     ),
   );
+
+  it.effect("attached config reports ready without spawning and stop touches nothing", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let readyCount = 0;
+        let shutdownCount = 0;
+        const ready = yield* Deferred.make<void>();
+        const spawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => Effect.die("attached backend must not spawn")),
+        );
+
+        const instance = yield* makeTestInstance({
+          spawnerLayer,
+          config: { ...baseConfig, attached: true },
+          onReady: Effect.sync(() => {
+            readyCount += 1;
+          }).pipe(Effect.andThen(Deferred.succeed(ready, void 0)), Effect.asVoid),
+          onShutdown: Effect.sync(() => {
+            shutdownCount += 1;
+          }),
+        });
+
+        yield* instance.start;
+        yield* Deferred.await(ready);
+
+        const running = yield* instance.snapshot;
+        assert.isTrue(running.ready);
+        assert.isTrue(Option.isNone(running.activePid));
+
+        yield* instance.stop();
+
+        const stopped = yield* instance.snapshot;
+        assert.equal(readyCount, 1);
+        assert.equal(shutdownCount, 1);
+        assert.isFalse(stopped.desiredRunning);
+        assert.isFalse(stopped.ready);
+      }),
+    ),
+  );
+
+  it.effect("attached backend that stops answering notifies shutdown and restarts", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const healthy = yield* Ref.make(true);
+        const resolves = yield* Ref.make(0);
+        const ready = yield* Deferred.make<void>();
+        const shutdownSeen = yield* Deferred.make<void>();
+        const spawnerLayer = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => Effect.die("attached backend must not spawn")),
+        );
+
+        const instance = yield* makeTestInstance({
+          spawnerLayer,
+          httpClientLayer: httpClientLayer((request) =>
+            Ref.get(healthy).pipe(Effect.map((ok) => responseForRequest(request, ok ? 200 : 503))),
+          ),
+          configResolve: Ref.update(resolves, (count) => count + 1).pipe(
+            Effect.as({ ...baseConfig, attached: true }),
+          ),
+          onReady: Deferred.succeed(ready, void 0).pipe(Effect.asVoid),
+          onShutdown: Deferred.succeed(shutdownSeen, void 0).pipe(Effect.asVoid),
+        });
+
+        yield* instance.start;
+        yield* Deferred.await(ready);
+        assert.equal(yield* Ref.get(resolves), 1);
+
+        // Five consecutive liveness misses (3s apart) end the attached run.
+        yield* Ref.set(healthy, false);
+        for (let miss = 0; miss < 5; miss += 1) {
+          yield* TestClock.adjust(Duration.seconds(3));
+        }
+        yield* Deferred.await(shutdownSeen);
+        assert.isTrue((yield* instance.snapshot).restartScheduled);
+
+        // The restart re-resolves configuration (rediscovering the service).
+        yield* TestClock.adjust(Duration.millis(500));
+        assert.equal(yield* Ref.get(resolves), 2);
+      }).pipe(Effect.provide(TestClock.layer())),
+    ),
+  );
 });

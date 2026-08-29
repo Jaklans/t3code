@@ -70,6 +70,7 @@ const backendConfigurationLayer = Layer.succeed(
   {
     resolvePrimary: Effect.die("unexpected resolvePrimary"),
     resolvePrimaryLabel: Effect.succeed("Windows"),
+    resolveAttachOrigin: Effect.succeed(Option.none()),
     resolveWsl: () => Effect.die("unexpected resolveWsl"),
   } satisfies DesktopBackendConfiguration.DesktopBackendConfiguration["Service"],
 );

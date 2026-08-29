@@ -3,14 +3,17 @@ import * as NodeOS from "node:os";
 import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Encoding from "effect/Encoding";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
+import { HttpClient } from "effect/unstable/http";
 
 import serverPackageJson from "../../../server/package.json" with { type: "json" };
 
@@ -61,6 +64,13 @@ export class DesktopBackendConfiguration extends Context.Service<
     // fall-back to Windows), so the env switcher can't show "WSL" for a
     // backend that actually resolved to Windows.
     readonly resolvePrimaryLabel: Effect.Effect<string>;
+    // Attach mode (settings.wslAttach): the origin of the standing WSL
+    // background service the primary attaches to, or None when the primary
+    // is a desktop-spawned backend. Bootstrap registers the desktop
+    // protocol against this origin so the window loads the UI the service
+    // serves. Cheap (one wsl.exe read of server-runtime.json) and falls back
+    // to the CLI default port when the service has not written its state.
+    readonly resolveAttachOrigin: Effect.Effect<Option.Option<URL>>;
   }
 >()("@t3tools/desktop/backend/DesktopBackendConfiguration") {}
 
@@ -626,6 +636,146 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   } satisfies DesktopBackendManager.DesktopBackendStartConfig;
 });
 
+// ---------------------------------------------------------------------------
+// Attach mode: the primary is the standing WSL background service.
+//
+// `t3 service install` (T3 Connect onboarding) leaves a systemd user unit in
+// the distro that runs an npm-installed, self-updating server on a fixed
+// port. In attach mode the desktop launches nothing: it discovers that
+// server (server-runtime.json), verifies it answers from Windows, and hands
+// the pool a config with `attached: true`. The desktop may bootstrap the
+// service — start it when it is installed but stopped, install it when the
+// unit is missing — but never stops it; quitting the app leaves every
+// session running. Bootstrapping is reported as a transient preflight
+// failure so the instance's restart loop polls until the service answers.
+// ---------------------------------------------------------------------------
+
+const WSL_SERVICE_DEFAULT_PORT = 3773;
+const WSL_SERVICE_PROBE_TIMEOUT = Duration.seconds(2);
+const WSL_SERVICE_INSTALL_RETRY_COOLDOWN = Duration.minutes(2);
+
+type WslServiceInstallState =
+  | { readonly _tag: "Idle" }
+  | { readonly _tag: "Installing" }
+  | { readonly _tag: "Failed"; readonly detail: string; readonly failedAtMs: number };
+
+const wslServiceOrigin = (port: number): URL => new URL(`http://127.0.0.1:${port}`);
+
+// True when a T3 server answers its public descriptor at `origin`. Probed
+// from the Windows side on purpose: in WSL mirrored networking a listener
+// can be up inside the distro before Windows can reach the port.
+const probeWslService = (origin: URL): Effect.Effect<boolean, never, HttpClient.HttpClient> =>
+  Effect.gen(function* () {
+    const client = yield* HttpClient.HttpClient;
+    const response = yield* client.get(new URL("/.well-known/t3/environment", origin).toString());
+    return response.status >= 200 && response.status < 300;
+  }).pipe(
+    Effect.scoped,
+    Effect.timeout(WSL_SERVICE_PROBE_TIMEOUT),
+    Effect.orElseSucceed(() => false),
+  );
+
+const resolveWslAttachConfig = Effect.fn("desktop.backendConfiguration.resolveWslAttach")(
+  function* (input: {
+    readonly distro: string | null;
+    // Kicks the service's bootstrap (start/install) when it is not answering
+    // and describes what is being waited on.
+    readonly ensureService: (distro: string) => Effect.Effect<string>;
+  }): Effect.fn.Return<
+    DesktopBackendManager.DesktopBackendStartConfig,
+    never,
+    | DesktopEnvironment.DesktopEnvironment
+    | DesktopWslEnvironment.DesktopWslEnvironment
+    | HttpClient.HttpClient
+  > {
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    const wslEnv = yield* DesktopWslEnvironment.DesktopWslEnvironment;
+
+    const buildConfig = (
+      port: number,
+      runningDistro: string | null,
+      preflightFailure: Option.Option<DesktopBackendManager.PreflightFailure>,
+    ) =>
+      ({
+        // Inert for attached configs: nothing is spawned.
+        executablePath: "wsl.exe",
+        entryPath: "",
+        cwd: environment.backendCwd,
+        env: {},
+        extendEnv: false,
+        args: [],
+        bootstrap: {
+          mode: "desktop" as const,
+          noBrowser: true,
+          port,
+          host: "0.0.0.0",
+          // No desktop-issued seed: the service owns auth. The desktop pairs
+          // through the service's CLI instead (DesktopWslAttachAuth).
+          desktopBootstrapToken: "",
+          tailscaleServeEnabled: false,
+          tailscaleServePort: 443,
+        },
+        bootstrapDelivery: "stdin" as const,
+        httpBaseUrl: wslServiceOrigin(port),
+        captureOutput: false,
+        preflightFailure,
+        attached: true,
+        ...(runningDistro !== null ? { runningDistro } : {}),
+      }) satisfies DesktopBackendManager.DesktopBackendStartConfig;
+    const transient = (port: number, runningDistro: string | null, reason: string) =>
+      buildConfig(port, runningDistro, Option.some({ reason, fatal: false }));
+
+    if (!(yield* wslEnv.isAvailable)) {
+      return transient(WSL_SERVICE_DEFAULT_PORT, null, "WSL is not available on this system");
+    }
+    const distroProbe = yield* wslEnv.probeDistros.pipe(
+      Effect.map((distros) => ({ _tag: "Success", distros }) as const),
+      Effect.catch((error) => Effect.succeed({ _tag: "Failure", error } as const)),
+    );
+    if (distroProbe._tag === "Failure") {
+      return transient(
+        WSL_SERVICE_DEFAULT_PORT,
+        null,
+        `Unable to list WSL distributions: ${distroProbe.error.message}`,
+      );
+    }
+    const runningDistro = input.distro
+      ? (distroProbe.distros.find(
+          (installed) => installed.name.toLowerCase() === input.distro?.toLowerCase(),
+        )?.name ?? null)
+      : (distroProbe.distros.find((installed) => installed.isDefault)?.name ?? null);
+    if (runningDistro === null) {
+      return buildConfig(
+        WSL_SERVICE_DEFAULT_PORT,
+        null,
+        Option.some({
+          reason: input.distro
+            ? `WSL distro is not installed: ${input.distro}`
+            : "WSL has no default distribution",
+          fatal: true,
+        }),
+      );
+    }
+
+    const runtime = yield* wslEnv.readServiceRuntime(runningDistro);
+    const port = Option.match(runtime, {
+      onNone: () => WSL_SERVICE_DEFAULT_PORT,
+      onSome: (state) => state.port,
+    });
+    const origin = wslServiceOrigin(port);
+    if (yield* probeWslService(origin)) {
+      return buildConfig(port, runningDistro, Option.none());
+    }
+    const waitingOn = yield* input.ensureService(runningDistro);
+    yield* Effect.logInfo("WSL service not answering yet; waiting", {
+      origin: origin.href,
+      distro: runningDistro,
+      waitingOn,
+    });
+    return transient(port, runningDistro, waitingOn);
+  },
+);
+
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -634,6 +784,7 @@ export const make = Effect.gen(function* () {
   const wslServerTree = yield* DesktopWslServerTree.DesktopWslServerTree;
   const settings = yield* DesktopAppSettings.DesktopAppSettings;
   const crypto = yield* Crypto.Crypto;
+  const httpClient = yield* HttpClient.HttpClient;
   // SynchronizedRef (not a plain Ref) so the read-generate-write is atomic.
   // crypto.randomBytes is a yield point, and resolvePrimary + resolveWsl can
   // resolve concurrently; with a plain Ref both could observe None, generate
@@ -692,6 +843,73 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  // Attach-mode bootstrap. Installing runs detached and is tracked here so
+  // each resolve cycle (every few seconds while the primary retries) reports
+  // progress instead of piling up concurrent `npx t3@latest service install`
+  // runs. A failed install is retried after a cooldown so a transient
+  // network problem self-heals without hammering the registry.
+  const installStateRef = yield* Ref.make<WslServiceInstallState>({ _tag: "Idle" });
+  const ensureWslService = Effect.fn("desktop.backendConfiguration.ensureWslService")(function* (
+    distro: string,
+  ) {
+    const installState = yield* Ref.get(installStateRef);
+    if (installState._tag === "Installing") {
+      return "Installing the T3 Code background service in WSL (npx t3@latest service install)…";
+    }
+    const status = yield* wslEnvironment.getServiceStatus(distro);
+    if (status.installed) {
+      if (status.active) {
+        return "The T3 Code background service is running in WSL but not reachable from Windows yet (booting, updating its runtime, or bound to a non-mirrored address)";
+      }
+      const started = yield* wslEnvironment.startService(distro);
+      return started
+        ? "Starting the T3 Code background service in WSL (systemctl --user start t3code.service)…"
+        : "Could not start t3code.service in WSL (systemctl --user start failed); retrying";
+    }
+    if (installState._tag === "Failed") {
+      const elapsed = Date.now() - installState.failedAtMs;
+      if (elapsed < Duration.toMillis(WSL_SERVICE_INSTALL_RETRY_COOLDOWN)) {
+        return `Installing the T3 Code background service failed; retrying shortly. ${installState.detail}`;
+      }
+    }
+    yield* Ref.set(installStateRef, { _tag: "Installing" });
+    yield* Effect.forkDetach(
+      wslEnvironment.installService(distro).pipe(
+        Effect.flatMap((result) =>
+          Ref.set<WslServiceInstallState>(
+            installStateRef,
+            result.ok
+              ? { _tag: "Idle" }
+              : { _tag: "Failed", detail: result.detail, failedAtMs: Date.now() },
+          ).pipe(
+            Effect.andThen(
+              result.ok
+                ? Effect.logInfo("WSL service installed", { distro })
+                : Effect.logWarning("WSL service install failed", {
+                    distro,
+                    detail: result.detail,
+                  }),
+            ),
+          ),
+        ),
+      ),
+    );
+    return "Installing the T3 Code background service in WSL (npx t3@latest service install)…";
+  });
+
+  const buildWslAttachConfig = Effect.gen(function* () {
+    const persistedSettings = yield* settings.get;
+    yield* wslEnvironment.preWarm(persistedSettings.wslDistro);
+    return yield* resolveWslAttachConfig({
+      distro: persistedSettings.wslDistro,
+      ensureService: ensureWslService,
+    }).pipe(
+      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+      Effect.provideService(DesktopWslEnvironment.DesktopWslEnvironment, wslEnvironment),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+  });
+
   const buildWindowsPrimaryConfig = Effect.gen(function* () {
     const shared = yield* sharedInputs;
     const resourceMonitorPath = yield* resolveResourceMonitorPath().pipe(
@@ -713,20 +931,29 @@ export const make = Effect.gen(function* () {
   // created once at layer init, but configResolve fires on each restart).
   const describePrimary = Effect.gen(function* () {
     const persistedSettings = yield* settings.get;
-    const wslRequested = persistedSettings.wslOnly && persistedSettings.wslBackendEnabled;
+    // Attach takes precedence over wsl-only: both mean "no Windows backend",
+    // attach additionally means "no desktop-spawned backend at all".
+    const attachRequested = persistedSettings.wslAttach && persistedSettings.wslBackendEnabled;
+    const wslRequested =
+      attachRequested || (persistedSettings.wslOnly && persistedSettings.wslBackendEnabled);
     // Only honor wsl-only when WSL is actually usable. If the user
     // persisted wsl-only but WSL has since become unavailable (wsl.exe
     // removed, no distro), fall back to the Windows primary instead of
     // looping forever on preflight failures: the Connections backend
     // control is hidden while WSL is unavailable, so a stuck WSL primary
     // would otherwise leave no in-app way back to Windows.
-    const useWsl = wslRequested && (yield* wslEnvironment.isAvailable);
-    return { useWsl, wslRequested, distro: persistedSettings.wslDistro };
+    const available = yield* wslEnvironment.isAvailable;
+    const useWsl = wslRequested && available;
+    const useAttach = attachRequested && available;
+    return { useWsl, useAttach, wslRequested, distro: persistedSettings.wslDistro };
   });
 
   return DesktopBackendConfiguration.of({
     resolvePrimary: Effect.gen(function* () {
-      const { useWsl, wslRequested } = yield* describePrimary;
+      const { useWsl, useAttach, wslRequested } = yield* describePrimary;
+      if (useAttach) {
+        return yield* buildWslAttachConfig;
+      }
       if (useWsl) {
         return yield* buildWslPrimaryConfig;
       }
@@ -738,12 +965,30 @@ export const make = Effect.gen(function* () {
       return yield* buildWindowsPrimaryConfig;
     }).pipe(Effect.withSpan("desktop.backendConfiguration.resolvePrimary")),
     resolvePrimaryLabel: Effect.gen(function* () {
-      const { useWsl, distro } = yield* describePrimary;
+      const { useWsl, useAttach, distro } = yield* describePrimary;
       if (!useWsl) {
         return environment.platform === "win32" ? "Windows" : "Local environment";
       }
+      if (useAttach) {
+        return distro ? `WSL service (${distro})` : "WSL service";
+      }
       return distro ? `WSL (${distro})` : "WSL";
     }).pipe(Effect.withSpan("desktop.backendConfiguration.resolvePrimaryLabel")),
+    resolveAttachOrigin: Effect.gen(function* () {
+      const { useAttach, distro } = yield* describePrimary;
+      if (!useAttach) {
+        return Option.none<URL>();
+      }
+      const runtime = yield* wslEnvironment.readServiceRuntime(distro);
+      return Option.some(
+        wslServiceOrigin(
+          Option.match(runtime, {
+            onNone: () => WSL_SERVICE_DEFAULT_PORT,
+            onSome: (state) => state.port,
+          }),
+        ),
+      );
+    }).pipe(Effect.withSpan("desktop.backendConfiguration.resolveAttachOrigin")),
     resolveWsl: (input) =>
       Effect.gen(function* () {
         const shared = yield* sharedInputs;

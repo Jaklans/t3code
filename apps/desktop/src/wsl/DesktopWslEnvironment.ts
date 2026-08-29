@@ -25,6 +25,13 @@ const BUILD_TIMEOUT = Duration.minutes(5);
 const USER_HOME_TIMEOUT = Duration.seconds(5);
 const TREE_EXEC_TIMEOUT = Duration.seconds(20);
 const MATERIALIZE_TIMEOUT = Duration.minutes(3);
+// Standing background service (`t3 service install`): systemd user unit.
+const SERVICE_UNIT = "t3code.service";
+const SERVICE_EXEC_TIMEOUT = Duration.seconds(20);
+const SERVICE_PAIR_TIMEOUT = Duration.seconds(45);
+// `npx t3@latest service install` downloads the CLI and writes the unit; the
+// service then npm-installs its pinned runtime on first boot (minutes).
+const SERVICE_INSTALL_TIMEOUT = Duration.minutes(15);
 const TOOLCHAIN_TRANSPORT_RETRY_LIMIT = 12;
 const BUILD_TRANSPORT_RETRY_LIMIT = 2;
 
@@ -45,6 +52,27 @@ export type EnsureWslNodePtyResult =
       readonly fatal: boolean;
       readonly retryLimit?: number;
     };
+
+// Runtime state the in-distro server persists next to its database
+// (`<T3CODE_HOME>/userdata/server-runtime.json`) while it is listening.
+export interface WslServiceRuntime {
+  readonly pid: number;
+  readonly port: number;
+  readonly host: string | null;
+  readonly origin: string;
+}
+
+export interface WslServiceStatus {
+  // The systemd user unit file exists (`t3 service install` ran).
+  readonly installed: boolean;
+  // `systemctl --user is-active` reports active.
+  readonly active: boolean;
+}
+
+export interface WslServicePairingCredential {
+  readonly credential: string;
+  readonly expiresAt: string;
+}
 
 export class DesktopWslDistroListError extends Schema.TaggedErrorClass<DesktopWslDistroListError>()(
   "DesktopWslDistroListError",
@@ -96,6 +124,26 @@ export class DesktopWslEnvironment extends Context.Service<
       windowsTreeRoot: string,
       version: string,
     ) => Effect.Effect<Option.Option<string>>;
+    // Attach mode (see DesktopAppSettings.wslAttach): the desktop never
+    // launches a backend; it discovers and pairs with the standing
+    // background service the distro runs on its own. The desktop is allowed
+    // to bootstrap that service (install when absent, start when stopped)
+    // but must never stop it — closing the app leaves it running.
+    readonly readServiceRuntime: (
+      distro: string | null,
+    ) => Effect.Effect<Option.Option<WslServiceRuntime>>;
+    readonly getServiceStatus: (distro: string | null) => Effect.Effect<WslServiceStatus>;
+    readonly startService: (distro: string | null) => Effect.Effect<boolean>;
+    readonly installService: (
+      distro: string | null,
+    ) => Effect.Effect<{ readonly ok: boolean; readonly detail: string }>;
+    // Mints a short-lived one-time pairing credential through the service's
+    // own CLI (`t3 auth pairing create`), which writes to the database the
+    // running server reads from. The desktop exchanges it for a 30-day
+    // bearer session once and persists that instead.
+    readonly issueServicePairingCredential: (
+      distro: string | null,
+    ) => Effect.Effect<Option.Option<WslServicePairingCredential>>;
   }
 >()("@t3tools/desktop/wsl/DesktopWslEnvironment") {}
 
@@ -933,6 +981,183 @@ const makeIsAvailable = (
     return yield* fileSystem.exists(wslExePath).pipe(Effect.orElseSucceed(() => false));
   });
 
+// Like runWslExecImpl but captures stdout/stderr. `wsl.exe --exec` passes
+// argv verbatim to the Linux side (no Windows-side shell re-escaping), so
+// `sh -c '<script>'` is safe to use for the small discovery scripts below.
+const runWslExecCaptureImpl = (
+  distro: string | null,
+  execArgs: ReadonlyArray<string>,
+  timeout: Duration.Duration,
+): Effect.Effect<ShellResult, never, ChildProcessSpawner.ChildProcessSpawner> =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const command = ChildProcess.make(
+        "wsl.exe",
+        [...buildDistroArgs(distro), "--exec", ...execArgs],
+        {
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+          killSignal: "SIGTERM",
+          forceKillAfter: PROCESS_TERMINATE_GRACE,
+        },
+      );
+      const handle = yield* spawner.spawn(command);
+      const [stdoutBytes, stderrBytes, exitCode] = yield* Effect.all(
+        [Stream.runCollect(handle.stdout), Stream.runCollect(handle.stderr), handle.exitCode],
+        { concurrency: "unbounded" },
+      );
+      return {
+        exitCode: exitCode as unknown as number,
+        stdout: decodeUtf8(concatChunks(stdoutBytes)),
+        stderr: decodeUtf8(concatChunks(stderrBytes)),
+        transportFailure: null,
+      } satisfies ShellResult;
+    }),
+  ).pipe(
+    Effect.timeoutOption(timeout),
+    Effect.map(Option.getOrElse((): ShellResult => TIMEOUT_RESULT)),
+    Effect.catch((error) =>
+      Effect.succeed<ShellResult>({
+        exitCode: 127,
+        stdout: "",
+        stderr: `\n${error.message}`,
+        transportFailure: "process",
+      }),
+    ),
+  );
+
+// Resolves the service's T3 home the same way the unit does: the unit's
+// T3CODE_HOME when installed, else the CLI default (~/.t3).
+const SERVICE_HOME_SCRIPT = `home=$(systemctl --user show -p Environment --value ${SERVICE_UNIT} 2>/dev/null | tr ' ' '\\n' | sed -n 's/^T3CODE_HOME=//p' | head -n1)
+home=\${home:-$HOME/.t3}`;
+
+const SERVICE_RUNTIME_SCRIPT = `${SERVICE_HOME_SCRIPT}
+cat "$home/userdata/server-runtime.json"`;
+
+const parseServiceRuntime = (raw: string): Option.Option<WslServiceRuntime> => {
+  try {
+    const parsed: unknown = JSON.parse(raw.trim());
+    if (typeof parsed !== "object" || parsed === null) return Option.none();
+    const record = parsed as Record<string, unknown>;
+    const pid = record.pid;
+    const port = record.port;
+    const origin = record.origin;
+    if (
+      typeof pid !== "number" ||
+      !Number.isInteger(pid) ||
+      typeof port !== "number" ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65_535 ||
+      typeof origin !== "string"
+    ) {
+      return Option.none();
+    }
+    const host = typeof record.host === "string" ? record.host : null;
+    return Option.some({ pid, port, host, origin });
+  } catch {
+    return Option.none();
+  }
+};
+
+const readServiceRuntimeImpl = (
+  distro: string | null,
+): Effect.Effect<
+  Option.Option<WslServiceRuntime>,
+  never,
+  ChildProcessSpawner.ChildProcessSpawner
+> =>
+  runWslExecCaptureImpl(distro, ["sh", "-c", SERVICE_RUNTIME_SCRIPT], SERVICE_EXEC_TIMEOUT).pipe(
+    Effect.map((result) =>
+      result.exitCode === 0 ? parseServiceRuntime(result.stdout) : Option.none<WslServiceRuntime>(),
+    ),
+  );
+
+const SERVICE_STATUS_SCRIPT = `if systemctl --user cat ${SERVICE_UNIT} >/dev/null 2>&1; then echo installed:1; else echo installed:0; fi
+printf 'active:%s\\n' "$(systemctl --user is-active ${SERVICE_UNIT} 2>/dev/null)"`;
+
+const getServiceStatusImpl = (
+  distro: string | null,
+): Effect.Effect<WslServiceStatus, never, ChildProcessSpawner.ChildProcessSpawner> =>
+  runWslExecCaptureImpl(distro, ["sh", "-c", SERVICE_STATUS_SCRIPT], SERVICE_EXEC_TIMEOUT).pipe(
+    Effect.map((result) => ({
+      installed: result.stdout.includes("installed:1"),
+      active: result.stdout.includes("active:active"),
+    })),
+  );
+
+const startServiceImpl = (
+  distro: string | null,
+): Effect.Effect<boolean, never, ChildProcessSpawner.ChildProcessSpawner> =>
+  runWslExecCaptureImpl(
+    distro,
+    ["systemctl", "--user", "start", SERVICE_UNIT],
+    SERVICE_EXEC_TIMEOUT,
+  ).pipe(Effect.map((result) => result.exitCode === 0));
+
+// Installs the service with the published CLI. Runs in a login shell so the
+// user's version-managed Node/npm are on PATH (same preamble the node-pty
+// preflight uses). Non-interactive: `service install` never prompts.
+const installServiceImpl = (
+  distro: string | null,
+): Effect.Effect<
+  { readonly ok: boolean; readonly detail: string },
+  never,
+  ChildProcessSpawner.ChildProcessSpawner
+> =>
+  runWslShell(distro, "npx --yes t3@latest service install", SERVICE_INSTALL_TIMEOUT).pipe(
+    Effect.map((result) => ({
+      ok: result.exitCode === 0 && result.transportFailure === null,
+      detail: `${result.stdout}${result.stderr}`.trim().slice(-2000),
+    })),
+  );
+
+// Uses the exact runtime the service runs (service-state.json activeVersion)
+// so the credential lands in the same database with a matching schema.
+const SERVICE_PAIR_SCRIPT = `set -e
+${SERVICE_HOME_SCRIPT}
+version=$(node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(s.activeVersion||"")' "$home/runtime/service-state.json")
+[ -n "$version" ]
+exec env T3CODE_HOME="$home" node "$home/runtime/versions/$version/node_modules/t3/dist/bin.mjs" auth pairing create --json --ttl 5m --label "T3 Code Desktop"`;
+
+const parsePairingCredential = (stdout: string): Option.Option<WslServicePairingCredential> => {
+  for (const line of stdout.split("\n").toReversed()) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed !== "object" || parsed === null) continue;
+      const record = parsed as Record<string, unknown>;
+      if (typeof record.credential === "string" && record.credential.length > 0) {
+        return Option.some({
+          credential: record.credential,
+          expiresAt: typeof record.expiresAt === "string" ? record.expiresAt : "",
+        });
+      }
+    } catch {
+      // keep scanning
+    }
+  }
+  return Option.none();
+};
+
+const issueServicePairingCredentialImpl = (
+  distro: string | null,
+): Effect.Effect<
+  Option.Option<WslServicePairingCredential>,
+  never,
+  ChildProcessSpawner.ChildProcessSpawner
+> =>
+  runWslShell(distro, SERVICE_PAIR_SCRIPT, SERVICE_PAIR_TIMEOUT).pipe(
+    Effect.map((result) =>
+      result.exitCode === 0
+        ? parsePairingCredential(result.stdout)
+        : Option.none<WslServicePairingCredential>(),
+    ),
+  );
+
 export interface DesktopWslEnvironmentTestStub {
   readonly isAvailable?: boolean;
   readonly distros?: ReadonlyArray<WslDistro>;
@@ -950,6 +1175,16 @@ export interface DesktopWslEnvironmentTestStub {
     windowsTreeRoot: string,
     version: string,
   ) => Option.Option<string>;
+  readonly readServiceRuntime?: (distro: string | null) => Option.Option<WslServiceRuntime>;
+  readonly getServiceStatus?: (distro: string | null) => WslServiceStatus;
+  readonly startService?: (distro: string | null) => boolean;
+  readonly installService?: (distro: string | null) => {
+    readonly ok: boolean;
+    readonly detail: string;
+  };
+  readonly issueServicePairingCredential?: (
+    distro: string | null,
+  ) => Option.Option<WslServicePairingCredential>;
 }
 
 export const layerTest = (stub: DesktopWslEnvironmentTestStub = {}) => {
@@ -978,6 +1213,23 @@ export const layerTest = (stub: DesktopWslEnvironmentTestStub = {}) => {
       materializeServerTree: (distro, windowsTreeRoot, version) =>
         Effect.succeed(
           stub.materializeServerTree?.(distro, windowsTreeRoot, version) ?? Option.none<string>(),
+        ),
+      readServiceRuntime: (distro) =>
+        Effect.succeed(stub.readServiceRuntime?.(distro) ?? Option.none<WslServiceRuntime>()),
+      getServiceStatus: (distro) =>
+        Effect.succeed(stub.getServiceStatus?.(distro) ?? { installed: false, active: false }),
+      startService: (distro) => Effect.succeed(stub.startService?.(distro) ?? false),
+      installService: (distro) =>
+        Effect.succeed(
+          stub.installService?.(distro) ?? {
+            ok: false,
+            detail: "installService stub not configured",
+          },
+        ),
+      issueServicePairingCredential: (distro) =>
+        Effect.succeed(
+          stub.issueServicePairingCredential?.(distro) ??
+            Option.none<WslServicePairingCredential>(),
         ),
     }),
   );
@@ -1067,6 +1319,24 @@ export const layer = Layer.effect(
           Effect.withSpan("desktop.wsl.ensureNodePty"),
         ),
       materializeServerTree,
+      readServiceRuntime: (distro) =>
+        provideSpawner(readServiceRuntimeImpl(distro)).pipe(
+          Effect.withSpan("desktop.wsl.readServiceRuntime"),
+        ),
+      getServiceStatus: (distro) =>
+        provideSpawner(getServiceStatusImpl(distro)).pipe(
+          Effect.withSpan("desktop.wsl.getServiceStatus"),
+        ),
+      startService: (distro) =>
+        provideSpawner(startServiceImpl(distro)).pipe(Effect.withSpan("desktop.wsl.startService")),
+      installService: (distro) =>
+        provideSpawner(installServiceImpl(distro)).pipe(
+          Effect.withSpan("desktop.wsl.installService"),
+        ),
+      issueServicePairingCredential: (distro) =>
+        provideSpawner(issueServicePairingCredentialImpl(distro)).pipe(
+          Effect.withSpan("desktop.wsl.issueServicePairingCredential"),
+        ),
     });
   }),
 );
