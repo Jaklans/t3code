@@ -1,6 +1,7 @@
 import * as NodeOS from "node:os";
 
 import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Duration from "effect/Duration";
@@ -867,7 +868,7 @@ export const make = Effect.gen(function* () {
         : "Could not start t3code.service in WSL (systemctl --user start failed); retrying";
     }
     if (installState._tag === "Failed") {
-      const elapsed = Date.now() - installState.failedAtMs;
+      const elapsed = (yield* Clock.currentTimeMillis) - installState.failedAtMs;
       if (elapsed < Duration.toMillis(WSL_SERVICE_INSTALL_RETRY_COOLDOWN)) {
         return `Installing the T3 Code background service failed; retrying shortly. ${installState.detail}`;
       }
@@ -876,21 +877,27 @@ export const make = Effect.gen(function* () {
     yield* Effect.forkDetach(
       wslEnvironment.installService(distro).pipe(
         Effect.flatMap((result) =>
-          Ref.set<WslServiceInstallState>(
-            installStateRef,
-            result.ok
-              ? { _tag: "Idle" }
-              : { _tag: "Failed", detail: result.detail, failedAtMs: Date.now() },
-          ).pipe(
-            Effect.andThen(
-              result.ok
-                ? Effect.logInfo("WSL service installed", { distro })
-                : Effect.logWarning("WSL service install failed", {
-                    distro,
-                    detail: result.detail,
-                  }),
+          Clock.currentTimeMillis
+            .pipe(
+              Effect.flatMap((now) =>
+                Ref.set<WslServiceInstallState>(
+                  installStateRef,
+                  result.ok
+                    ? { _tag: "Idle" }
+                    : { _tag: "Failed", detail: result.detail, failedAtMs: now },
+                ),
+              ),
+            )
+            .pipe(
+              Effect.andThen(
+                result.ok
+                  ? Effect.logInfo("WSL service installed", { distro })
+                  : Effect.logWarning("WSL service install failed", {
+                      distro,
+                      detail: result.detail,
+                    }),
+              ),
             ),
-          ),
         ),
       ),
     );
