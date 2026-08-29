@@ -16,6 +16,7 @@ import {
   bootstrapRemoteBearerSession,
   fetchRemoteSessionState,
 } from "@t3tools/client-runtime/authorization";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Encoding from "effect/Encoding";
@@ -147,7 +148,8 @@ export const make = Effect.gen(function* () {
       if (Option.isNone(persisted)) return Option.none<string>();
       const session = persisted.value;
       if (session.origin !== origin.href) return Option.none<string>();
-      if (session.expiresAtEpochMs - Date.now() < SESSION_EXPIRY_MARGIN_MS) {
+      const now = yield* Clock.currentTimeMillis;
+      if (session.expiresAtEpochMs - now < SESSION_EXPIRY_MARGIN_MS) {
         return Option.none<string>();
       }
       const bearerToken = yield* decryptPersistedSession(session);
@@ -168,7 +170,7 @@ export const make = Effect.gen(function* () {
         distro: input.distro,
       });
     }
-    const issuedAtMs = Date.now();
+    const issuedAtMs = yield* Clock.currentTimeMillis;
     const session = yield* bootstrapRemoteBearerSession({
       httpBaseUrl: origin.href,
       credential: credential.value.credential,
@@ -187,7 +189,7 @@ export const make = Effect.gen(function* () {
     yield* logAttachAuthInfo("paired with WSL service", {
       origin: origin.href,
       distro: input.distro ?? "default",
-      expiresAt: new Date(expiresAtEpochMs).toISOString(),
+      expiresAtEpochMs,
     });
     return session.access_token;
   });
