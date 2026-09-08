@@ -191,7 +191,8 @@ describe("release workflow tracing config propagation", () => {
 
       expect(workflow).not.toContain("client_tracing_token:");
       expect(workflow).not.toContain("needs.relay_public_config.outputs.client_tracing_token");
-      expect(workflow).toContain('--github-env-file "$RUNNER_TEMP/relay-client-tracing.env"');
+      // Fork: relay_public_config is stubbed; it still produces the artifact.
+      expect(workflow).toContain('touch "$RUNNER_TEMP/relay-client-tracing.env"');
       expect(workflow).toContain("name: relay-client-tracing-config");
       expect(workflow).toContain('cat "$config_path" >> "$GITHUB_ENV"');
     }).pipe(Effect.provide(NodeServices.layer)),
